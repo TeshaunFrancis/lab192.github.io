@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Route Reader</title>
+<meta name="description" content="A tool that reads a pasted delivery route page from pinDeliver GO and turns it into a summary and a table of stops. It shows status, time versus estimate and package counts, and exports to CSV or copies rows for pasting into Google Sheets. Simple light and dark card layout. Similar to a delivery log parser.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+:root{--bg:#f7f6f3;--card:#fff;--ink:#1d1d1b;--mute:#6b6a64;--line:#e3e1da;--accent:#2f6f4f;--late:#b3402a;--early:#2f6f4f;color-scheme:light;
+box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#171716;--card:#222220;--ink:#ecebe6;--mute:#9a988f;--line:#383733;--accent:#6fbf93;--late:#e9876f;--early:#6fbf93;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#171716;--card:#222220;--ink:#ecebe6;--mute:#9a988f;--line:#383733;--accent:#6fbf93;--late:#e9876f;--early:#6fbf93;color-scheme:dark}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+main{max-width:860px;margin:0 auto;padding:20px 16px 40px}
+h1{font-size:22px;margin:0 0 4px}
+p.sub{margin:0 0 16px;color:var(--mute);font-size:14px}
+textarea{width:100%;height:140px;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);font:13px/1.4 ui-monospace,Menlo,Consolas,monospace;resize:vertical}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+button{border:1px solid var(--line);background:var(--card);color:var(--ink);padding:10px 14px;border-radius:10px;font:inherit;font-weight:600;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]) button.primary{color:#102018}}
+button:disabled{opacity:.5;cursor:default}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin:16px 0}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.stat b{display:block;font-size:20px}
+.stat span{color:var(--mute);font-size:12px}
+.wrap{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:10px}
+table{border-collapse:collapse;width:100%;font-size:14px}
+th,td{padding:8px 10px;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--mute);font-size:12px;font-weight:600}
+tr:last-child td{border-bottom:0}
+.late{color:var(--late);font-weight:600}.early{color:var(--early);font-weight:600}
+#msg{min-height:20px;font-size:14px;color:var(--mute)}
+.hide{display:none}
+</style>
+</head>
+<body>
+<main>
+<h1>Route Reader</h1>
+<p class="sub">Open your pinDeliver route link in your phone's browser, select all, copy, then paste it below. Everything is read on your device and nothing is sent anywhere.</p>
+<textarea id="inp" placeholder="Paste the route page text here (or its HTML)"></textarea>
+<div class="row">
+  <button class="primary" id="go">Read route</button>
+  <button id="clr">Clear</button>
+</div>
+<div id="msg"></div>
+<div id="out" class="hide">
+  <div class="grid" id="stats"></div>
+  <div class="row">
+    <button id="csv">Download CSV</button>
+    <button id="copy">Copy for Google Sheets</button>
+  </div>
+  <div class="wrap"><table><thead><tr><th>#</th><th>Address</th><th>Recipient</th><th>Status</th><th>Time</th><th>vs est.</th><th>Pkgs</th></tr></thead><tbody id="rows"></tbody></table></div>
+</div>
+</main>
+<script>
+const $=s=>document.querySelector(s);
+const MARK="\u0001";
+const NOISE=/^(((Call( \(alt\))?|GPS)\s*)+|Extra address info:?)$/i;
+let current=null;
+
+function toLines(raw){
+  if(/<(div|html|h4|body)\b/i.test(raw)){
+    const doc=new DOMParser().parseFromString(raw,"text/html");
+    doc.querySelectorAll("script,style").forEach(n=>n.remove());
+    const out=[],BLOCK=/^(DIV|P|LI|TR|TABLE|SECTION|H[1-6]|UL|OL|TD|TH|BR)$/;
+    let buf="";
+    const flush=()=>{const t=buf.replace(/\s+/g," ").trim();buf="";if(t)out.push(t)};
+    (function walk(n){
+      if(n.nodeType===3){buf+=n.nodeValue;return}
+      if(n.nodeType!==1)return;
+      const b=BLOCK.test(n.tagName);
+      if(b)flush();
+      if(n.tagName==="A"){const h=(n.getAttribute("href")||"").trim();if(h){flush();out.push(MARK+h)}}
+      n.childNodes.forEach(walk);
+      if(b)flush();
+    })(doc.body||doc);
+    flush();
+    return out;
+  }
+  return raw.split(/\r?\n/).map(s=>s.replace(/\s+/g," ").trim()).filter(Boolean);
+}
+
+const tm=s=>{const m=(s||"").match(/(\d{1,2}):(\d{2})/);return m?(+m[1])*60+(+m[2]):null};
+const hhmm=s=>{const m=(s||"").match(/(\d{1,2}):(\d{2})/);return m?m[1].padStart(2,"0")+":"+m[2]:""};
+
+function parse(lines){
+  const text=lines.filter(l=>l[0]!==MARK).join("\n");
+  const g=re=>{const m=text.match(re);return m?m[1].trim():""};
+  const c=text.match(/OK:\s*(\d+)\s*Not home:\s*(\d+)\s*Not delivered:\s*(\d+)/);
+  const sum={
+    route:lines.find(l=>/^(?=.*\d)[A-Z0-9-]{2,12}$/.test(l))||"Route",
+    planned:g(/Driving time:\s*(.+)/),started:g(/Started:\s*(.+)/),completed:g(/Completed:\s*(.+)/),
+    actual:g(/Actual driving time:\s*(.+)/),perHour:g(/Deliveries \/ hour:\s*([\d.,]+)/),
+    ok:c?c[1]:"",notHome:c?c[2]:"",notDelivered:c?c[3]:""
+  };
+  const stops=[];
+  let blk,phones,lat,lon,est,sender,status,deliv,items,coll,started=false;
+  const reset=()=>{blk=[];phones=[];lat="";lon="";est="";sender="";status="";deliv="";items=[];coll=false};
+  reset();
+  for(const l of lines){
+    if(l[0]===MARK){
+      if(!started)continue;
+      const h=l.slice(1);
+      if(/^tel:/i.test(h)){const n=h.slice(4).replace(/[<>]/g,"").trim();if(n)phones.push(n)}
+      const m=h.match(/daddr=(-?[\d.]+),(-?[\d.]+)/);if(m){lat=m[1];lon=m[2]}
+      continue;
+    }
+    if(/Deliveries \/ hour/.test(l)){started=true;continue}
+    if(!started)continue;
+    if(/^Original estimated delivery time:/i.test(l)){est=l.split(":").slice(1).join(":").trim();continue}
+    if(/^Sender:/i.test(l)){sender=l.replace(/^Sender:\s*/i,"");continue}
+    if(/^Packages:/i.test(l)){
+      const pk=parseInt((l.match(/\d+/)||[""])[0],10);
+      let h=blk,street="",city="",pc="",rest=[];
+      const i=h.findIndex(x=>/^\d{4,5}\s+\S/.test(x));
+      if(i>=1){street=h[i-1];const m=h[i].match(/^(\d{4,5})\s+(.*)$/);pc=m[1];city=m[2];rest=h.slice(i+1)}
+      else{h=h.slice(-4);street=h[0]||"";city=h[1]||"";rest=h.slice(2)}
+      const a=tm(est),b=tm(deliv);
+      stops.push({street,postal:pc,city,
+        extra:rest.length>1?rest.slice(0,-1).join(" / "):"",
+        recipient:rest.length?rest[rest.length-1]:"",
+        status,estimated:est,delivered:deliv,time:hhmm(deliv),
+        diff:(a!==null&&b!==null)?b-a:null,
+        sender,items:items.join("; "),packages:isNaN(pk)?"":pk,lat,lon,phones:phones.join(" | ")});
+      reset();continue;
+    }
+    if(!coll&&(/^OK\b/.test(l)||/^(Not home|Not delivered):?\s*\d+\s*$/.test(l)||/^\d+$/.test(l)))continue;
+    const m=l.match(/^(Delivered|Unhandled|Not home|Not delivered|Failed)\b:?\s*(.*)$/i);
+    if(m&&!coll){status=m[1];deliv=m[2];coll=true;continue}
+    if(coll){items.push(l);continue}
+    if(NOISE.test(l))continue;
+    blk.push(l);
+  }
+  return {sum,stops};
+}
+
+function render(d){
+  const s=d.sum,total=d.stops.reduce((n,x)=>n+(+x.packages||0),0);
+  const stats=[[s.route,"Route"],[d.stops.length,"Stops"],[total,"Packages"],[s.perHour||"-","Deliveries / hour"],
+    [s.actual||"-","Actual driving"],[(hhmm(s.started)||"-")+" – "+(hhmm(s.completed)||"-"),"Started – done"]];
+  const g=$("#stats");g.textContent="";
+  for(const [v,k] of stats){
+    const e=document.createElement("div");e.className="stat";
+    const b=document.createElement("b");b.textContent=v;
+    const sp=document.createElement("span");sp.textContent=k;
+    e.append(b,sp);g.append(e);
+  }
+  const tb=$("#rows");tb.textContent="";
+  d.stops.forEach((x,i)=>{
+    const tr=document.createElement("tr");
+    const cells=[i+1,x.street+(x.city?", "+x.city:""),x.recipient,x.status,x.time,"",x.packages];
+    cells.forEach((v,j)=>{
+      const td=document.createElement("td");
+      if(j===5&&x.diff!==null){td.textContent=(x.diff>0?"+":"")+x.diff+" min";td.className=x.diff>0?"late":"early"}
+      else td.textContent=v;
+      tr.append(td);
+    });
+    tb.append(tr);
+  });
+  $("#out").classList.remove("hide");
+}
+
+const COLS=["street","postal","city","extra","recipient","status","estimated","delivered","diff","sender","items","packages","lat","lon","phones"];
+const HEAD=["Street","Postal code","City","Extra info","Recipient","Status","Estimated","Delivered","Minutes vs estimate","Sender","Items","Packages","Lat","Lon","Phones"];
+const tsvCell=v=>String(v??"").replace(/[\t\r\n]+/g," ");
+const csvCell=v=>'"'+String(v??"").replace(/"/g,'""')+'"';
+const table=(cell,sep)=>[HEAD.map(cell).join(sep)].concat(current.stops.map(x=>COLS.map(c=>cell(x[c])).join(sep))).join("\n");
+
+function say(t){$("#msg").textContent=t}
+
+$("#go").onclick=()=>{
+  const raw=$("#inp").value.trim();
+  if(!raw){say("Paste the route page first.");return}
+  const d=parse(toLines(raw));
+  if(!d.stops.length){current=null;$("#out").classList.add("hide");say(/Picking list/i.test(raw)&&/Loading list/i.test(raw)?"This is the start page. Tap the route name (for example FR01) to open the route page, then copy that page instead.":"I couldn't find any stops. Make sure you copied the whole route page, including the stop list.");return}
+  current=d;render(d);say("");
+};
+$("#clr").onclick=()=>{$("#inp").value="";$("#out").classList.add("hide");current=null;say("")};
+
+$("#csv").onclick=()=>{
+  if(!current)return;
+  try{
+    const blob=new Blob(["\ufeff"+table(csvCell,",")],{type:"text/csv;charset=utf-8"});
+    const a=document.createElement("a");
+    a.href=URL.createObjectURL(blob);
+    a.download="route_"+current.sum.route+".csv";
+    document.body.append(a);a.click();a.remove();
+    setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+    say("Downloaded.");
+  }catch(e){say("Couldn't save the file. Try \u201cCopy for Google Sheets\u201d.")}
+};
+
+$("#copy").onclick=async()=>{
+  if(!current)return;
+  const t=table(tsvCell,"\t");
+  try{await navigator.clipboard.writeText(t);say("Copied. Open your Google Sheet, tap a cell and paste.");return}catch(e){}
+  const ta=document.createElement("textarea");ta.value=t;document.body.append(ta);ta.select();
+  let ok=false;try{ok=document.execCommand("copy")}catch(e){}
+  ta.remove();
+  say(ok?"Copied. Open your Google Sheet, tap a cell and paste.":"Copy was blocked here. Use “Download CSV” and import it into Sheets.");
+};
+</script>
+</body>
+</html>
